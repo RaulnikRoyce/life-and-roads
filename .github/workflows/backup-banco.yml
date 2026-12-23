@@ -49,7 +49,7 @@ jobs:
           export MYSQL_PWD="$DB_PASSWORD"
           mysqldump --host="$DB_HOST" --port="${DB_PORT:-3306}" --user="$DB_USER" \
             --ssl-mode=VERIFY_CA --ssl-ca=ca.pem \
-            --single-transaction --set-gtid-purged=OFF --no-tablespaces \
+            --set-gtid-purged=OFF --no-tablespaces --column-statistics=0 --skip-lock-tables --skip-add-locks \
             --routines --triggers "$DB_NAME" | gzip -9 > "life-and-roads-$(date -u +%Y%m%d).sql.gz"
           ls -la *.sql.gz
           # Sanidade: o dump precisa ter as tabelas do produto.
