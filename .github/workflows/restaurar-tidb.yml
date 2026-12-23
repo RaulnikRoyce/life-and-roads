@@ -1,0 +1,128 @@
+name: restaurar-tidb
+
+# Restaura o dump criptografado do backup-banco na instância TiDB Cloud.
+# Manual, uma vez. Não sobe nada em texto aberto: o dump só existe
+# descriptografado dentro do runner e morre com ele.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Run ID do backup-banco (vazio = último com sucesso)'
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  restaurar:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Segredos presentes
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+          TIDB_HOST: ${{ secrets.TIDB_HOST }}
+          TIDB_USER: ${{ secrets.TIDB_USER }}
+          TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+        run: |
+          test -n "$BACKUP_PASSPHRASE"
+          test -n "$TIDB_HOST" -a -n "$TIDB_USER" -a -n "$TIDB_PASSWORD"
+
+      - name: Descobrir o run do backup
+        id: backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh api "repos/${{ github.repository }}/actions/workflows/backup-banco.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id')
+          fi
+          test -n "$RUN_ID" -a "$RUN_ID" != "null"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Usando backup do run $RUN_ID"
+
+      - name: Baixar artifact do backup
+        uses: actions/download-artifact@v4
+        with:
+          name: backup-mysql-${{ steps.backup.outputs.run_id }}
+          run-id: ${{ steps.backup.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: backup
+
+      - name: Descriptografar e sanitizar para o TiDB
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          ls -la backup
+          f=$(ls backup/*.sql.gz.gpg | head -1)
+          test -n "$f"
+          printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --quiet --pinentry-mode loopback \
+            --passphrase-fd 0 --decrypt "$f" | gunzip > dump.sql
+          # Sanidade igual à do backup: tabelas do produto presentes.
+          grep -c "CREATE TABLE" dump.sql | xargs test 5 -le
+          # Ajustes de compatibilidade MySQL -> TiDB.
+          sed -i \
+            -e '/^LOCK TABLES/d' \
+            -e '/^UNLOCK TABLES/d' \
+            -e '/DISABLE KEYS/d' \
+            -e '/ENABLE KEYS/d' \
+            -e '/GTID_PURGED/d' \
+            -e '/SQL_LOG_BIN/d' \
+            -e 's/DEFINER=`[^`]*`@`[^`]*`//g' \
+            -e 's/utf8mb4_0900_ai_ci/utf8mb4_unicode_ci/g' \
+            -e 's/utf8mb4_0900_bin/utf8mb4_unicode_ci/g' \
+            dump.sql
+          wc -l dump.sql
+
+      - name: Criar database e importar
+        env:
+          TIDB_HOST: ${{ secrets.TIDB_HOST }}
+          TIDB_PORT: ${{ secrets.TIDB_PORT }}
+          TIDB_USER: ${{ secrets.TIDB_USER }}
+          TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+        run: |
+          export MYSQL_PWD="$TIDB_PASSWORD"
+          MYSQL="mysql --host=$TIDB_HOST --port=${TIDB_PORT:-4000} --user=$TIDB_USER \
+            --ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/ssl/certs/ca-certificates.crt"
+          $MYSQL -e "CREATE DATABASE IF NOT EXISTS life_and_roads
+            CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+          # foreign_key_checks=0: a ordem das tabelas no dump pode não
+          # respeitar as dependências de FK.
+          $MYSQL --init-command="SET SESSION foreign_key_checks=0" \
+            life_and_roads < dump.sql
+          rm -f dump.sql
+
+      - name: Checagens de sanidade
+        env:
+          TIDB_HOST: ${{ secrets.TIDB_HOST }}
+          TIDB_PORT: ${{ secrets.TIDB_PORT }}
+          TIDB_USER: ${{ secrets.TIDB_USER }}
+          TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+        run: |
+          export MYSQL_PWD="$TIDB_PASSWORD"
+          MYSQL="mysql --host=$TIDB_HOST --port=${TIDB_PORT:-4000} --user=$TIDB_USER \
+            --ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/ssl/certs/ca-certificates.crt \
+            --batch --skip-column-names life_and_roads"
+          echo "== tabelas =="
+          $MYSQL -e "SHOW TABLES;"
+          echo "== migrations registradas =="
+          $MYSQL -e "SELECT COUNT(*) FROM schema_migrations;"
+          echo "== contagens =="
+          $MYSQL -e "SELECT 'usuarios', COUNT(*) FROM usuarios
+                     UNION ALL SELECT 'fichas', COUNT(*) FROM fichas
+                     UNION ALL SELECT 'sessoes', COUNT(*) FROM sessoes;"
+          echo "== foreign keys =="
+          $MYSQL -e "SELECT TABLE_NAME, CONSTRAINT_NAME
+                     FROM information_schema.TABLE_CONSTRAINTS
+                     WHERE CONSTRAINT_SCHEMA='life_and_roads'
+                       AND CONSTRAINT_TYPE='FOREIGN KEY';"
+          echo "== smoke test: upsert com alias de linha (sintaxe do código) =="
+          $MYSQL -e "CREATE TABLE IF NOT EXISTS _smoke_upsert (
+                       id INT PRIMARY KEY, valor INT NOT NULL);
+                     INSERT INTO _smoke_upsert (id, valor) VALUES (1, 10) AS novo
+                       ON DUPLICATE KEY UPDATE valor = novo.valor;
+                     INSERT INTO _smoke_upsert (id, valor) VALUES (1, 20) AS novo
+                       ON DUPLICATE KEY UPDATE valor = novo.valor;
+                     SELECT valor FROM _smoke_upsert WHERE id = 1;
+                     DROP TABLE _smoke_upsert;"
