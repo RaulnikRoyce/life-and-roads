@@ -26,10 +26,10 @@ export async function salvar(
 ): Promise<LocalizacaoDto> {
   await getPool().execute<ResultSetHeader>(
     `INSERT INTO localizacoes (usuario_id, latitude, longitude)
-     VALUES (?, ?, ?) AS novo
+     VALUES (?, ?, ?)
      ON DUPLICATE KEY UPDATE
-        latitude = novo.latitude,
-        longitude = novo.longitude`,
+        latitude = VALUES(latitude),
+        longitude = VALUES(longitude)`,
     [usuarioId, dados.latitude, dados.longitude],
   );
   return dados;
